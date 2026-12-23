@@ -15,7 +15,6 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     ops,
     skipOps,
-    skipXPUIf,
     xfail,
 )
 from torch.testing._internal.common_methods_invocations import op_db
@@ -37,14 +36,12 @@ export_failures = {
     xfail("equal"),
     xfail("linalg.lstsq"),
     xfail("linalg.lstsq", "grad_oriented"),
-    xfail("nn.functional.ctc_loss"),
     xfail("nn.functional.gaussian_nll_loss"),
     xfail("tensor_split"),
 }
 
 # following are failing fake export on gpu device
 fake_export_failures = {
-    xfail("histogram"),
     xfail("masked.amax"),
     xfail("masked.amin"),
     xfail("masked.argmax"),
@@ -58,21 +55,19 @@ fake_export_failures = {
     xfail("masked.var"),
 }
 
-# following are failing fake export with no gpu device available
+# following are failing fake export on a build without the target gpu backend,
+# for reasons other than the device guard
 fake_export_no_gpu_failures = {
     xfail("geqrf"),
     xfail("sparse.sampled_addmm"),
     xfail("to_sparse"),
-    xfail("__getitem__"),
-    xfail("nn.functional.batch_norm"),
-    xfail("nn.functional.grid_sample"),
-    xfail("nn.functional.instance_norm"),
-    xfail("nn.functional.multi_margin_loss"),
-    xfail("nonzero"),
 }
 
 # CUDA-specific skip set generation
 fake_export_failures_cuda = fake_export_failures.copy()
+if not torch.cuda.is_available():
+    # _use_cudnn_ctc_loss.Tensor has no fake impl
+    fake_export_failures_cuda.add(xfail("nn.functional.ctc_loss"))
 if not torch.backends.cuda.is_built():
     fake_export_failures_cuda |= fake_export_no_gpu_failures
 
@@ -80,13 +75,6 @@ if not torch.backends.cuda.is_built():
 fake_export_failures_xpu = fake_export_failures.copy()
 if not torch.xpu._is_compiled():
     fake_export_failures_xpu |= fake_export_no_gpu_failures
-    fake_export_failures_xpu |= {
-        # https://github.com/intel/torch-xpu-ops/issues/5256
-        xfail("nn.functional.max_unpool2d"),
-        xfail("nn.functional.max_unpool2d", "grad"),
-        # https://github.com/intel/torch-xpu-ops/issues/5277
-        xfail("nn.functional.scaled_dot_product_attention"),
-    }
 
 fake_decomposition_failures = {
     xfail("linalg.matrix_rank"),
@@ -194,9 +182,8 @@ class TestExportOnFakeDevice(TestCase):
     # We set device-specific env variable to simulate a CPU machine with gpu build
     # Running this on all ops in op_db is too slow, so we only run on a selected subset
     @onlyAccelerator
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5157")
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Subprocess with simulated CPU machine imports op_db which triggers "
         "get_device_capability(); 0 devices raises Invalid device id on Windows.",
     )
@@ -267,7 +254,7 @@ for op in ops:
 
     @onlyAccelerator
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Failing on Windows, device_count() changes from 0 to 1 ",
     )
     def test_preserve_original_behavior(self, device):

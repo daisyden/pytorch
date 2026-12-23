@@ -458,6 +458,26 @@ class C10_API DeviceGuardImplRegistrar {
   static ::c10::impl::DeviceGuardImplRegistrar C10_ANONYMOUS_VARIABLE( \
       g_##DeviceType)(::c10::DeviceType::DevType, new DeviceGuardImpl());
 
+namespace detail {
+// Called when the registry slot for `type` is empty, i.e. the backend is not
+// linked into this build. If a fake tensor mode is active on this thread,
+// returns the same FakeGuardImpl that ensureDeviceGuardSet() installs, since a
+// FakeTensor reports its fake device and no kernel will run on it; otherwise
+// throws "not linked with support".
+//
+// Two exceptions still throw under fake mode: PrivateUse1, whose guard may be
+// registered later at runtime, so an empty slot there means "not registered
+// yet" rather than "fake device"; and device types without a backend
+// component (MAIA, Vulkan, Metal, FPGA, ...), which have no FakeGuardImpl.
+//
+// The guard is not placed in the registry, so hasDeviceGuardImpl() stays false
+// and Engine::start_device_threads() sizes no ready queue for it. backward()
+// on such a fake tensor therefore reaches the queue of whichever registered
+// backend has the largest deviceCount(), or hits an internal assert in
+// Engine::ready_queue when no registered backend covers the index.
+C10_API const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type);
+} // namespace detail
+
 inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // Two adjacent int16_t fields DeviceType and DeviceIndex has field access
   // miscompiled on NVCC. To workaround this issue, we apply a mask to the
@@ -467,12 +487,10 @@ inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // for more details
   static_assert(sizeof(DeviceType) == 1, "DeviceType is not 8-bit");
   auto p = device_guard_impl_registry[static_cast<size_t>(type) & 0xFF].load();
-
-  // This seems to be the first place where you make use of a device
-  // when you pass devices to factory functions.  Give a nicer error
-  // message in this case.
-  TORCH_CHECK(p, "PyTorch is not linked with support for ", type, " devices");
-  return p;
+  if (C10_LIKELY(p != nullptr)) {
+    return p;
+  }
+  return detail::getDeviceGuardImplSlow(type);
 }
 
 void C10_API
@@ -482,6 +500,10 @@ inline bool hasDeviceGuardImpl(DeviceType type) {
   return device_guard_impl_registry[static_cast<size_t>(type)].load();
 }
 
+void C10_API ensureDeviceGuardSet(DeviceType type);
+
+[[deprecated(
+    "ensureCUDADeviceGuardSet is deprecated, use ensureDeviceGuardSet(DeviceType::CUDA) instead")]]
 void C10_API ensureCUDADeviceGuardSet();
 
 } // namespace impl
