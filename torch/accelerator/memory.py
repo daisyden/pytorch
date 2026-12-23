@@ -2,14 +2,17 @@ from collections import OrderedDict
 from typing import Any
 
 import torch
+from torch.types import Device
 
-from ._utils import _device_t, _get_device_index
+from ._utils import _get_device_index
 
 
 __all__ = [
     "empty_cache",
     "empty_host_cache",
+    "get_allocator_settings",
     "get_memory_info",
+    "ipc_collect",
     "max_memory_allocated",
     "max_memory_reserved",
     "memory_allocated",
@@ -17,7 +20,70 @@ __all__ = [
     "memory_stats",
     "reset_accumulated_memory_stats",
     "reset_peak_memory_stats",
+    "set_allocator_settings",
 ]
+
+
+def get_allocator_settings() -> dict[str, Any]:
+    r"""Return the caching allocator options in effect, including defaults.
+
+    Keys are the option names of ``PYTORCH_ALLOC_CONF`` (see
+    :ref:`cuda-memory-envvars`), and sizes with an ``_mb`` suffix are in MiB,
+    as there. ``None`` is an unlimited size or an unset
+    ``expandable_segments_reserve``. ``roundup_power2_divisions`` maps
+    power-of-2 sizes in MiB to division counts. The options of the CUDA (also
+    ROCm) or MPS allocator are included in builds with that allocator, whether
+    or not a device is available; other builds return only the shared options.
+    ``backend`` is not included, as it cannot change at runtime.
+
+    The result can be passed to :func:`set_allocator_settings` to restore the
+    options. Neither function initializes the accelerator.
+
+    Example::
+
+        >>> saved = torch.accelerator.get_allocator_settings()
+        >>> torch.accelerator.set_allocator_settings({"max_split_size_mb": 128})
+        >>> torch.accelerator.set_allocator_settings(saved)
+    """
+    return torch._C._accelerator_getAllocatorSettingsDict()
+
+
+def set_allocator_settings(settings: dict[str, Any], /) -> None:
+    r"""Set the given caching allocator options and leave the others unchanged.
+
+    Every value is checked before any option changes. Unlike
+    ``PYTORCH_ALLOC_CONF`` strings, values are typed: a bool, an int, a float,
+    a str, ``None``, or a dict of those. As in a config string, a larger
+    ``large_segment_size_mb`` also raises ``max_non_split_rounding_mb`` unless
+    it is given. The options apply to the whole process, and an allocation in
+    another thread during the call can see some options changed and others not
+    yet. Memory snapshots keep reporting the last config string.
+
+    Args:
+        settings (dict): options with the names and value types that
+            :func:`get_allocator_settings` returns. ``roundup_power2_divisions``
+            also takes one int for every size. Its dict replaces the whole
+            table: the sizes up to the smallest key get that key's count, and
+            the sizes between or above the keys get 0 (no rounding) unless a
+            ``">"`` key gives the count above the largest one. Reserves are
+            fractions of device memory or strings such as ``"40G"`` for GiB.
+
+    Raises:
+        TypeError: if a value has the wrong type, such as a float for a size.
+        ValueError: if an option is unknown or a value is out of range, such
+            as a negative size.
+
+    .. note::
+        Existing memory is not reallocated. On CUDA,
+        ``per_process_memory_fraction`` sets a device's memory limit when its
+        allocator is created; after that, only an allocator with
+        ``throw_on_cudamalloc_oom`` checks the new value, when it needs a new
+        segment. Use :func:`torch.cuda.memory.set_per_process_memory_fraction`
+        to change the limit of a device in use.
+    """
+    if not isinstance(settings, dict):
+        raise TypeError(f"settings must be a dict, got {type(settings).__name__}")
+    torch._C._accelerator_setAllocatorSettingsDict(settings)
 
 
 def empty_cache() -> None:
@@ -38,6 +104,9 @@ def empty_host_cache() -> None:
 
     .. note:: This function is a no-op if the memory allocator for the current
         :ref:`accelerator <accelerators>` has not been initialized.
+
+    .. note:: Memory cached by a private pool that is still alive, such as a
+        :class:`torch.cuda.HostMemPool` or the pool of a captured graph, is kept.
     """
     torch._C._accelerator_emptyHostCache()
 
@@ -51,7 +120,7 @@ def _flatten_stats(result: list[tuple[str, Any]], prefix: str, value: Any) -> No
         result.append((prefix, value))
 
 
-def memory_stats(device_index: _device_t = None, /) -> OrderedDict[str, Any]:
+def memory_stats(device_index: Device = None, /) -> OrderedDict[str, Any]:
     r"""Return a dictionary of accelerator device memory allocator statistics for a given device index.
 
     The return value of this function is a dictionary of statistics, each of
@@ -124,7 +193,7 @@ def memory_stats(device_index: _device_t = None, /) -> OrderedDict[str, Any]:
     return OrderedDict(flat_stats)
 
 
-def memory_allocated(device_index: _device_t = None, /) -> int:
+def memory_allocated(device_index: Device = None, /) -> int:
     r"""Return the current :ref:`accelerator<accelerators>` device memory occupied by tensors
     in bytes for a given device index.
 
@@ -140,7 +209,7 @@ def memory_allocated(device_index: _device_t = None, /) -> int:
     return memory_stats(device_index).get("allocated_bytes.all.current", 0)
 
 
-def max_memory_allocated(device_index: _device_t = None, /) -> int:
+def max_memory_allocated(device_index: Device = None, /) -> int:
     r"""Return the current :ref:`accelerator<accelerators>` maximum device memory occupied by tensors
     in bytes for a given device index.
 
@@ -160,7 +229,7 @@ def max_memory_allocated(device_index: _device_t = None, /) -> int:
     return memory_stats(device_index).get("allocated_bytes.all.peak", 0)
 
 
-def memory_reserved(device_index: _device_t = None, /) -> int:
+def memory_reserved(device_index: Device = None, /) -> int:
     r"""Return the current :ref:`accelerator<accelerators>` device memory managed by the caching allocator
     in bytes for a given device index.
 
@@ -176,7 +245,7 @@ def memory_reserved(device_index: _device_t = None, /) -> int:
     return memory_stats(device_index).get("reserved_bytes.all.current", 0)
 
 
-def max_memory_reserved(device_index: _device_t = None, /) -> int:
+def max_memory_reserved(device_index: Device = None, /) -> int:
     r"""Return the current :ref:`accelerator<accelerators>` maximum device memory managed by the caching allocator
     in bytes for a given device index.
 
@@ -196,7 +265,7 @@ def max_memory_reserved(device_index: _device_t = None, /) -> int:
     return memory_stats(device_index).get("reserved_bytes.all.peak", 0)
 
 
-def reset_accumulated_memory_stats(device_index: _device_t = None, /) -> None:
+def reset_accumulated_memory_stats(device_index: Device = None, /) -> None:
     r"""Reset the "accumulated" (historical) stats tracked by the current :ref:`accelerator<accelerators>`
     memory allocator for a given device index.
 
@@ -215,7 +284,7 @@ def reset_accumulated_memory_stats(device_index: _device_t = None, /) -> None:
     return torch._C._accelerator_resetAccumulatedStats(device_index)
 
 
-def reset_peak_memory_stats(device_index: _device_t = None, /) -> None:
+def reset_peak_memory_stats(device_index: Device = None, /) -> None:
     r"""Reset the "peak" stats tracked by the current :ref:`accelerator<accelerators>`
     memory allocator for a given device index.
 
@@ -234,7 +303,7 @@ def reset_peak_memory_stats(device_index: _device_t = None, /) -> None:
     return torch._C._accelerator_resetPeakStats(device_index)
 
 
-def get_memory_info(device_index: _device_t = None, /) -> tuple[int, int]:
+def get_memory_info(device_index: Device = None, /) -> tuple[int, int]:
     r"""Return the current device memory information for a given device index.
 
     Args:
@@ -275,3 +344,15 @@ def _snapshot(device=None, augment_with_fx_traces: bool = False):
     return torch.cuda.memory._snapshot(
         device, augment_with_fx_traces=augment_with_fx_traces
     )
+
+
+def ipc_collect() -> None:
+    r"""Force collect :ref:`accelerator<accelerators>` device memory released by IPC (Inter Process Communication).
+
+    Frees device memory of tensors previously shared with other processes once all consumers have released them,
+    and closes the shared memory file used for reference counting if it has no active counters. This is useful
+    when the producer process has stopped sending tensors and wants to release unused memory.
+
+    .. note:: This function is a no-op on the current :ref:`accelerator <accelerators>` that do not support IPC.
+    """
+    torch._C._accelerator_ipcCollect()

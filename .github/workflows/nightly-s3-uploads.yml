@@ -18,13 +18,18 @@ permissions:
   id-token: write
 
 jobs:
+  check-ci:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/_check-ci.yml
+
   upload-stats-to-s3:
+    needs: check-ci
     if: github.repository_owner == 'pytorch'
     runs-on: ubuntu-22.04
     environment: upload-stats
     steps:
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/test-infra/.github/actions/checkout-pytorch@main
         with:
           fetch-depth: 1
           submodules: false

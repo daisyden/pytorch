@@ -183,7 +183,7 @@ class NbFloatTests(TestCase):
                 return str(e)
 
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-        self.assertIn("__float__ returned non-float", result)
+        self.assertEqual(result, fn(torch.tensor(0)))
 
     def test_float_returning_int_raises(self):
         # A numeric-but-wrong-type return (int is not float) must still raise.
@@ -200,7 +200,7 @@ class NbFloatTests(TestCase):
                 return str(e)
 
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-        self.assertIn("__float__ returned non-float (type int)", result)
+        self.assertEqual(result, fn(torch.tensor(0)))
 
     def test_float_raising_exception_propagates(self):
         class RaisingFloat:
@@ -264,6 +264,49 @@ class NbFloatTests(TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0)), 42.0
         )
 
+    def test_float_result_is_exact_float(self):
+        class IntSub(int):
+            pass
+
+        class FloatSub(float):
+            pass
+
+        class Index:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        class FloatSubResult:
+            def __float__(self):
+                return FloatSub(2.5)
+
+        class IntResult:
+            def __float__(self):
+                return 1
+
+        cases = {
+            "index": lambda: float(Index(4)),
+            "index_int_subclass": lambda: float(Index(IntSub(3))),
+            "index_non_int": lambda: float(Index(1.5)),
+            "index_overflow": lambda: float(Index(2**2000)),
+            "float_subclass_result": lambda: float(FloatSubResult()),
+            "int_result": lambda: float(IntResult()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    result = case()
+                except (TypeError, OverflowError) as e:
+                    return type(e), str(e)
+                return type(result), result
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.tensor(0)), fn(None))
+
     def test_index_fallback_no_float_no_index_raises(self):
         class NoSlots:
             pass
@@ -314,12 +357,7 @@ class NbFloatTests(TestCase):
         self.assertIn(
             "value cannot be converted to type double without overflow", result
         )
-        # Eager now raises c10::Error, and under TORCH_SHOW_CPP_STACKTRACES the
-        # translator reports what() rather than what_without_backtrace(),
-        # appending a C++ backtrace; run_test.py sets that flag when it retries a
-        # single test. Only eager is trimmed - the compiled `result` is a literal
-        # Dynamo synthesizes, so it must stay one line.
-        self.assertEqual(result, eager_result.splitlines()[0])
+        self.assertEqual(result, eager_result)
 
     @skipIfCrossRef
     def test_tensor_dunder_float(self):

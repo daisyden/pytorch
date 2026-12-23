@@ -290,6 +290,40 @@ class NbIntTests(TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0)), 42
         )
 
+    def test_int_result_is_exact_int(self):
+        class IntSub(int):
+            pass
+
+        class IntSubResult:
+            def __int__(self):
+                return IntSub(3)
+
+        class Index:
+            def __init__(self, value):
+                self.value = value
+
+            def __index__(self):
+                return self.value
+
+        cases = {
+            "int_subclass_result": lambda: int(IntSubResult()),
+            "index_int_subclass": lambda: int(Index(IntSub(4))),
+            "index_bool": lambda: int(Index(True)),
+            "index_non_int": lambda: int(Index(1.5)),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    result = case()
+                except TypeError as e:
+                    return type(e), str(e)
+                return type(result), result
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.tensor(0)), fn(None))
+
     def test_index_fallback_no_int_no_index_raises(self):
         class NoSlots:
             pass
@@ -337,12 +371,7 @@ class NbIntTests(TestCase):
         self.assertIn(
             "value cannot be converted to type int64_t without overflow", result
         )
-        # Eager now raises c10::Error, and under TORCH_SHOW_CPP_STACKTRACES the
-        # translator reports what() rather than what_without_backtrace(),
-        # appending a C++ backtrace; run_test.py sets that flag when it retries a
-        # single test. Only eager is trimmed - the compiled `result` is a literal
-        # Dynamo synthesizes, so it must stay one line.
-        self.assertEqual(result, eager_result.splitlines()[0])
+        self.assertEqual(result, eager_result)
 
     def test_tensor_dunder_int(self):
         def fn(x):

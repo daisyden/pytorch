@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, TYPE_CHECKING
 
-from torch._utils_internal import log_triton_builds
+from torch._utils_internal import get_file_path, log_triton_builds
 
 from ..utils import apply_subprocess_env, clear_caches
 
@@ -44,7 +44,7 @@ def _reload_python_module(
 def _set_triton_ptxas_path() -> None:
     if os.environ.get("TRITON_PTXAS_PATH") is not None:
         return
-    ptxas = Path(__file__).absolute().parents[2] / "bin" / "ptxas"
+    ptxas = Path(get_file_path("torch")) / "bin" / "ptxas"
     if not ptxas.exists():
         return
     if ptxas.is_file() and os.access(ptxas, os.X_OK):
@@ -53,18 +53,22 @@ def _set_triton_ptxas_path() -> None:
         warnings.warn(f"{ptxas} exists but is not an executable")
 
 
-def _set_triton_libdevice_path() -> None:
+def _set_triton_libdevice_path(use_pytorch_libdevice: bool | None = None) -> None:
     """
     Use the CUDA toolkit's libdevice instead of Triton's bundled version.
     This ensures Triton's libdevice calls match CUDA eager numerics for bitwise
-    precision.  Gated by config.eager_numerics.use_pytorch_libdevice and by
-    config.emulate_precision_casts, which also requests eager-like numerics.
+    precision.  Gated by use_pytorch_libdevice, which defaults to
+    config.eager_numerics.use_pytorch_libdevice or config.emulate_precision_casts
+    (which also requests eager-like numerics).
     """
     from torch._inductor import config
 
-    if not (
-        config.eager_numerics.use_pytorch_libdevice or config.emulate_precision_casts
-    ):
+    if use_pytorch_libdevice is None:
+        use_pytorch_libdevice = (
+            config.eager_numerics.use_pytorch_libdevice
+            or config.emulate_precision_casts
+        )
+    if not use_pytorch_libdevice:
         return
 
     _set_triton_libdevice_path_impl()
@@ -232,6 +236,58 @@ def _worker_compile_triton(
             kernel.prepare_for_pickle()
             # We can release this memory in the compile subprocesses:
             linecache.clearcache()
+            return kernel, elapsed_ns // 1000
+        except Exception as e:
+            fail = str(e)
+            raise
+        finally:
+            log_triton_builds(fail=fail)
+
+
+def _worker_compile_triton_thread(
+    load_kernel: Callable[[], CachingAutotuner],
+    extra_env: dict[str, str | None],
+    extra_config: dict[str, Any],
+) -> tuple[CachingAutotuner, int]:
+    """
+    Thread-mode worker for Triton compilation (nogil).
+
+    Unlike _worker_compile_triton, this doesn't need to:
+    - Prepare kernel for pickling (threads share memory)
+    - Handle subprocess-specific setup
+
+    But still needs to:
+    - Set TRITON_PTXAS_PATH
+    - Update environment (threads share environment, but updates persist)
+    - Patch config temporarily
+    """
+    _set_triton_ptxas_path()
+
+    # Environment updates in threads are shared across the process,
+    # but that's okay - these are compilation settings
+    if extra_env:
+        # os.environ values must be str; skip unset (None) entries.
+        os.environ.update({k: v for k, v in extra_env.items() if v is not None})
+        # Set libdevice path if passed via env from main process
+        libdevice_path = extra_env.get("TRITON_LIBDEVICE_PATH")
+        if libdevice_path:
+            try:
+                from triton import knobs
+
+                knobs.nvidia.libdevice_path = libdevice_path
+            except ImportError:
+                pass
+
+    from torch._inductor import config
+
+    with config.patch(extra_config):
+        fail = None
+        try:
+            start_ns = time.time_ns()
+            kernel = load_kernel()
+            kernel.precompile(warm_cache_only=True)
+            elapsed_ns = time.time_ns() - start_ns
+            # No need for prepare_for_pickle() - threads share memory
             return kernel, elapsed_ns // 1000
         except Exception as e:
             fail = str(e)
